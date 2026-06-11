@@ -1,0 +1,49 @@
+# Usage:
+#   docker compose build
+#   docker compose run --rm bench --backend pycr  --n 1000000,10000000
+#   docker compose run --rm bench --backend numba --n 1000000,10000000
+#   docker compose run --rm bench --backend numpy --n 1000000,10000000
+#   docker compose run --rm arith --ir results/CR/<run-dir>/opt_ir.txt --n 10000000
+#   docker compose run --rm dev   --backend pycr ...     # bind-mounts ./benchmarks
+#   docker compose run --rm shell                        # interactive shell
+
+x-bench-base: &bench-base
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: chains_benchmarks:latest
+  platform: "${BENCH_PLATFORM:-linux/arm64}"
+  cpuset: "0"
+  environment:
+    CPU_PIN: "${CPU_PIN:-0}"
+    OMP_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    NUMBA_NUM_THREADS: "1"
+  volumes:
+    - ./results:/app/results
+    - ./expressions.txt:/app/expressions.txt:ro
+
+services:
+  bench:
+    <<: *bench-base
+
+  arith:
+    <<: *bench-base
+    entrypoint: ["python", "-m", "benchmarks.arith_throughput"]
+    volumes:
+      - ./results:/app/results
+      - ./expressions.txt:/app/expressions.txt:ro
+      - ./benchmarks:/app/benchmarks:ro
+
+  dev:
+    <<: *bench-base
+    volumes:
+      - ./results:/app/results
+      - ./expressions.txt:/app/expressions.txt:ro
+      - ./benchmarks:/app/benchmarks:ro
+
+  shell:
+    <<: *bench-base
+    entrypoint: ["bash"]
+    command: []
