@@ -44,6 +44,7 @@ class Expression:
     source: str
     tree: object
     free_vars: tuple[str, ...]
+    groups: tuple[str, ...] = ()   # parent chain, e.g. ('polynomials', 'polynomials.deg6')
 
 
 _BIN = {
@@ -94,7 +95,7 @@ def _collect_vars(tree: object, out: set[str]) -> None:
         _collect_vars(tree.arg, out)
 
 
-def parse_expression(line: str) -> Expression:
+def parse_expression(line: str, *, groups: tuple[str, ...] = ()) -> Expression:
     """Parse a single line. Supports optional 'name: expr' prefix."""
     if ":" in line:
         head, _, rest = line.partition(":")
@@ -115,17 +116,32 @@ def parse_expression(line: str) -> Expression:
         source=source,
         tree=tree,
         free_vars=tuple(v for v in ALLOWED_VARS if v in free),
+        groups=groups,
     )
 
 
+def _parent_chain(section: str) -> tuple[str, ...]:
+    """'polynomials.deg6' -> ('polynomials', 'polynomials.deg6')."""
+    parts = section.split(".")
+    return tuple(".".join(parts[:i + 1]) for i in range(len(parts)))
+
+
 def load_expressions(path: str) -> list[Expression]:
+    """Parse expressions.txt. Sections defined by ``[name]`` or ``[name.sub]``
+    headers tag every following expression until the next header. Expressions
+    before any header have empty groups.
+    """
     out: list[Expression] = []
+    section: tuple[str, ...] = ()
     with open(path) as f:
         for raw in f:
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
-            out.append(parse_expression(line))
+            if line.startswith("[") and line.endswith("]"):
+                section = _parent_chain(line[1:-1].strip())
+                continue
+            out.append(parse_expression(line, groups=section))
     return out
 
 

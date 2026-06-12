@@ -13,11 +13,16 @@ def capture_fd(fd: int):
     of the with-block. Yields a callable that returns the captured text."""
     saved = os.dup(fd)
     tmp = tempfile.TemporaryFile(mode="w+b")
+
+    def read_text() -> str:
+        tmp.flush()
+        tmp.seek(0)
+        return tmp.read().decode("utf-8", "replace")
+
     try:
         os.dup2(tmp.fileno(), fd)
-        text_holder: list[str] = []
         try:
-            yield lambda: (tmp.flush(), tmp.seek(0), text_holder.append(tmp.read().decode("utf-8", "replace")), text_holder[-1])[-1]
+            yield read_text
         finally:
             os.dup2(saved, fd)
     finally:

@@ -1,4 +1,4 @@
-"""Numba backend: njit a scalar function and run it over a loop."""
+"""numba backend: njit a scalar, loop with prange over preallocated buffers."""
 from __future__ import annotations
 
 from typing import Any, Callable
@@ -7,6 +7,7 @@ import numpy as np
 import numba
 
 from ..ast_compile import Expression, to_python_source
+from ._common import make_inputs
 
 NAME = "numba"
 
@@ -18,37 +19,31 @@ _SCALAR_NS_SRC = (
 
 def _build_scalar(expr: Expression):
     args = ", ".join(expr.free_vars) if expr.free_vars else ""
-    src = (
-        _SCALAR_NS_SRC
-        + f"def _scalar({args}):\n"
-        + f"    return {to_python_source(expr.tree)}\n"
-    )
+    src = (_SCALAR_NS_SRC
+           + f"def _scalar({args}):\n"
+           + f"    return {to_python_source(expr.tree)}\n")
     ns: dict = {}
     exec(src, ns)
     return ns["_scalar"]
 
 
-def prepare(
-    expr: Expression,
-    dtype: np.dtype,
-    n: int,
-    *,
-    parallel: bool = False,
-    fastmath: bool = True,
-    **_: object,
-) -> tuple[Callable[[], np.ndarray], dict[str, Any]]:
+def compile_kernel(expr: Expression, *, dtype: np.dtype, n: int,
+                   parallel: bool = False, fastmath: bool = True):
+    """Build, compile, and warm up a numba kernel. Returns
+    (jit_kernel, out_buf, input_bufs)."""
     scalar = _build_scalar(expr)
     jit_scalar = numba.njit(fastmath=fastmath, cache=False)(scalar)
 
-    if len(expr.free_vars) == 1:
+    nv = len(expr.free_vars)
+    if nv == 1:
         def kernel(out, a):
             for i in numba.prange(out.shape[0]):
                 out[i] = jit_scalar(a[i])
-    elif len(expr.free_vars) == 2:
+    elif nv == 2:
         def kernel(out, a, b):
             for i in numba.prange(out.shape[0]):
                 out[i] = jit_scalar(a[i], b[i])
-    elif len(expr.free_vars) == 3:
+    elif nv == 3:
         def kernel(out, a, b, c):
             for i in numba.prange(out.shape[0]):
                 out[i] = jit_scalar(a[i], b[i], c[i])
@@ -59,21 +54,18 @@ def prepare(
                 out[i] = v
 
     jit_kernel = numba.njit(parallel=parallel, fastmath=fastmath, cache=False)(kernel)
-    inputs = [np.linspace(0.0, 1.0, n, dtype=dtype) for _ in expr.free_vars]
+    inputs = make_inputs(expr, dtype, n)
     out = np.empty(n, dtype=dtype)
+    jit_kernel(out, *inputs)  # trigger compilation
+    return jit_kernel, out, inputs
 
-    # Trigger compilation so inspect_llvm has something to show.
-    jit_kernel(out, *inputs)
 
-    ir_chunks = []
-    try:
-        for sig, ir in jit_kernel.inspect_llvm().items():
-            ir_chunks.append(f"; --- signature: {sig} ---\n{ir}")
-    except Exception as e:
-        ir_chunks.append(f"; inspect_llvm failed: {e}")
+def prepare(expr: Expression, *, dtype: np.dtype, n: int, **_: object
+            ) -> tuple[Callable[[], np.ndarray], dict[str, Any]]:
+    jit_kernel, out, inputs = compile_kernel(expr, dtype=dtype, n=n)
 
     def call():
         jit_kernel(out, *inputs)
         return out
 
-    return call, {"opt_ir": "\n\n".join(ir_chunks)}
+    return call, {"jit_kernel": jit_kernel}

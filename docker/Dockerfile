@@ -25,7 +25,9 @@ RUN pip install \
         "numba>=0.59" \
         "matplotlib>=3.8" \
         "sympy>=1.12" \
-        "mpmath>=1.3"
+        "mpmath>=1.3" \
+        "pandas>=2.1" \
+        "jupyterlab>=4.0"
 
 # pycr from git (its build will pull a compatible llvmlite if needed)
 RUN pip install "git+https://github.com/biehenjia/chains"
@@ -51,10 +53,11 @@ COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
 COPY benchmarks/ /app/benchmarks/
+COPY notebooks/ /app/notebooks/
 COPY expressions.txt /app/expressions.txt
 COPY pyproject.toml /app/pyproject.toml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["--help"]
+CMD ["python", "-m", "benchmarks.runner", "--help"]

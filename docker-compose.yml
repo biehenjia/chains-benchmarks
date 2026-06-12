@@ -1,10 +1,10 @@
 # Usage:
 #   docker compose build
-#   docker compose run --rm bench --backend pycr  --n 1000000,10000000
-#   docker compose run --rm bench --backend numba --n 1000000,10000000
-#   docker compose run --rm bench --backend numpy --n 1000000,10000000
-#   docker compose run --rm arith --ir results/CR/<run-dir>/opt_ir.txt --n 10000000
-#   docker compose run --rm dev   --backend pycr ...     # bind-mounts ./benchmarks
+#   docker compose run --rm bench --group polynomials.deg6
+#   docker compose run --rm bench --exprs poly --no-diag
+#   docker compose run --rm diag list
+#   docker compose run --rm diag ir_opt results/.../slot/
+#   docker compose run --rm py    python -m benchmarks.experiments.cache_residency
 #   docker compose run --rm shell                        # interactive shell
 
 x-bench-base: &bench-base
@@ -25,23 +25,52 @@ x-bench-base: &bench-base
     - ./expressions.txt:/app/expressions.txt:ro
 
 services:
+  # Default: runner. Pass runner flags directly. No args = run all expressions.
   bench:
     <<: *bench-base
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.runner"]
+    command: []
 
-  arith:
+  # Diagnostic dispatcher. Pass diag args directly.
+  diag:
     <<: *bench-base
-    entrypoint: ["python", "-m", "benchmarks.arith_throughput"]
-    volumes:
-      - ./results:/app/results
-      - ./expressions.txt:/app/expressions.txt:ro
-      - ./benchmarks:/app/benchmarks:ro
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.diag"]
+    command: ["list"]
 
+  # Generic Python entrypoint for one-offs (experiments, etc.).
+  py:
+    <<: *bench-base
+    entrypoint: ["/usr/local/bin/entrypoint.sh"]
+    command: ["python"]
+
+  # Dev variant: bind-mounts ./benchmarks so edits show up without rebuild.
+  # YAML merge keys can't append to a list, so we restate all three volumes.
   dev:
     <<: *bench-base
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.runner"]
+    command: []
     volumes:
       - ./results:/app/results
       - ./expressions.txt:/app/expressions.txt:ro
       - ./benchmarks:/app/benchmarks:ro
+
+  # Jupyter Lab on http://localhost:8888 (no token by default — local use).
+  # notebooks/ is bind-mounted so saves persist.
+  notebook:
+    <<: *bench-base
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "jupyter", "lab",
+                 "--ip=0.0.0.0", "--no-browser", "--allow-root",
+                 "--NotebookApp.token=", "--NotebookApp.password=",
+                 "--ServerApp.token=", "--ServerApp.password="]
+    command: []
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./results:/app/results
+      - ./expressions.txt:/app/expressions.txt:ro
+      - ./benchmarks:/app/benchmarks
+      - ./notebooks:/app/notebooks
+    working_dir: /app/notebooks
 
   shell:
     <<: *bench-base

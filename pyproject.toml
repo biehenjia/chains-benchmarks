@@ -7,6 +7,9 @@ name = "chains-benchmarks"
 version = "0.1.0"
 description = "Reproducible benchmarks comparing numpy, numba, and pycr (chains-of-recurrences)."
 requires-python = ">=3.10"
+# pycr is intentionally not listed here: the Docker build (docker/Dockerfile)
+# is the canonical install path and pins it from git. Add `pycr @ git+...` to
+# this list if you want `pip install -e .` to work outside Docker.
 dependencies = [
     "numpy",
     "numba",
@@ -14,7 +17,8 @@ dependencies = [
     "sympy",
     "mpmath",
     "llvmlite",
-    "pycr @ git+https://github.com/biehenjia/chains",
+    "pandas",
+    "jupyterlab",
 ]
 
 [tool.setuptools.packages.find]

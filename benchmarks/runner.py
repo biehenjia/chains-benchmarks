@@ -1,41 +1,62 @@
-"""Benchmark runner.
+"""Unified runner: target an expression group, run all backends, capture all diagnostics.
 
-Layout: results/<Backend>/<expr-slug>__<dtype>[__w<width>]__<timestamp>/
-        ├── expression.txt
-        ├── cr_tree.txt        (CR only)
-        ├── opt_ir.txt         (CR + Numba)
-        ├── llvm_mca.txt       (CR + Numba, if llc/llvm-mca available)
-        └── timings.json       (one entry per N)
+Protocol
+--------
+For each expression in the chosen group:
+  for each backend in {numpy, numba, pycr}:
+    time 100 calls at 100 N values linearly spaced from --n-min to --n-max
+    capture all applicable diagnostics into the slot's diag/ folder
+
+Output:
+  results/<group>/<ts>/
+    env.json
+    <expr>/<backend>/
+      timings.json
+      diag/ir_opt.ll  ir_unopt.ll  asm.s  mca.txt  cr_tree.txt  ...
+
+Usage
+-----
+    python -m benchmarks.runner --group polynomials.deg6
+    python -m benchmarks.runner --exprs poly,p6a
+    python -m benchmarks.runner --group polynomials --no-diag
 """
 from __future__ import annotations
 
 import argparse
-import datetime as dt
+import hashlib
 import importlib
 import json
 import os
 import platform
-import shutil
 import socket
-import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
+from . import layout
+from . import diag as _diag_pkg
 from .ast_compile import Expression, load_expressions
+from .runners import BACKENDS
 from .timing import time_callable
+# Diags auto-run after each slot are those declaring AUTO_RUN = True.
+DIAGS = [d for d in _diag_pkg.DIAGS
+         if getattr(importlib.import_module(f"benchmarks.diag.{d}"), "AUTO_RUN", True)]
 
-BACKENDS = {
-    "numpy": ("benchmarks.backends.numpy_backend", "NumPy"),
-    "numba": ("benchmarks.backends.numba_backend", "Numba"),
-    "pycr":  ("benchmarks.backends.pycr_backend",  "CR"),
+DEFAULTS = {
+    "n_min": 10_000,
+    "n_max": 1_000_000,
+    "n_samples": 100,
+    "spacing": "linear",
+    "dtype": "float64",
+    "width": 4,
+    "warmup": 1,
 }
 
 
-def _env_metadata() -> dict[str, Any]:
-    meta: dict[str, Any] = {
+def _env_metadata() -> dict:
+    meta: dict = {
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -48,7 +69,7 @@ def _env_metadata() -> dict[str, Any]:
         except Exception as e:
             meta[mod_name] = f"unavailable: {e}"
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-              "NUMBA_NUM_THREADS", "CPU_PIN"):
+              "NUMBA_NUM_THREADS", "CPU_PIN", "MCA_CPU"):
         if k in os.environ:
             meta[k] = os.environ[k]
     try:
@@ -64,202 +85,188 @@ def _env_metadata() -> dict[str, Any]:
     return meta
 
 
-def _slug(s: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_" else "_" for c in s)
+def _env_hash(env: dict) -> str:
+    blob = json.dumps(env, sort_keys=True).encode()
+    return "sha256:" + hashlib.sha256(blob).hexdigest()[:16]
 
 
-def _host_cpu() -> str:
-    """Best guess at the running CPU for llc/llvm-mca targeting.
-
-    Override via env var ``MCA_CPU`` (e.g. MCA_CPU=apple-m2)."""
-    if os.environ.get("MCA_CPU"):
-        return os.environ["MCA_CPU"]
-    try:
-        import llvmlite.binding as llvm
-        name = llvm.get_host_cpu_name()
-        if name and name != "generic":
-            return name
-    except Exception:
-        pass
-    # LLVM 14's llvmlite under Linux/aarch64 reports "generic" on Apple Silicon
-    # because /proc/cpuinfo doesn't expose the Apple chip identity. LLVM 14
-    # does know `apple-m1` as a target — use it as the aarch64 default.
-    if platform.machine() in ("aarch64", "arm64"):
-        return "apple-m1"
-    return "native"
-
-
-_LABEL_LINE_RE = __import__("re").compile(r"^([.\w][\w.$]*):\s*(?://.*)?$")
-
-
-def _extract_loops(asm: str) -> list[tuple[str, str]]:
-    """For each backward branch in ``asm``, return ``(name, snippet)`` where
-    snippet contains only the loop body — label, instructions, backedge — and
-    nothing else (no prologue, no preheader, no ret). Each snippet is fed
-    standalone to llvm-mca, which then detects the backedge from the
-    branch target instead of needing # LLVM-MCA-BEGIN/END markers.
-
-    Nesting works naturally: each backedge produces its own snippet. The
-    outermost loop's snippet contains the inner loop's label + body; the
-    inner loop's snippet contains just the inner body. Both are analyzed."""
-    lines = asm.splitlines()
-    label_pos: dict[str, int] = {}
-    backedges: list[tuple[int, int, str]] = []
-    for i, line in enumerate(lines):
-        m = _LABEL_LINE_RE.match(line)
-        if m:
-            label_pos[m.group(1)] = i
-            continue
-        s = line.strip()
-        if not s or s.startswith(("//", ";", "#")):
-            continue
-        tail = s.replace(",", " ").split()[-1]
-        if tail in label_pos:
-            backedges.append((label_pos[tail], i, tail))
-    backedges.sort(key=lambda t: (t[0], -t[1]))
-    out: list[tuple[str, str]] = []
-    for idx, (lpos, bpos, label) in enumerate(backedges):
-        name = f"loop_{idx}_{label.lstrip('.')}"
-        body = "\n".join(lines[lpos : bpos + 1]) + "\n"
-        out.append((name, body))
+def _ns(spacing: str, n_min: int, n_max: int, n_samples: int) -> list[int]:
+    if spacing == "linear":
+        arr = np.linspace(n_min, n_max, n_samples)
+    elif spacing == "log":
+        arr = np.logspace(np.log10(n_min), np.log10(n_max), n_samples)
+    else:
+        raise SystemExit(f"unknown spacing: {spacing!r}")
+    seen, out = set(), []
+    for x in arr:
+        v = max(1, int(round(float(x))))
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
     return out
 
 
-def _try_llvm_mca(ir_text: str, out_path: Path) -> None:
-    """Lower IR -> asm via llc, then run llvm-mca. Skip silently if missing."""
-    llc = shutil.which("llc-14") or shutil.which("llc")
-    mca = shutil.which("llvm-mca-14") or shutil.which("llvm-mca")
-    if not llc or not mca:
-        return
-    # Strip attributes llc-14 doesn't grok (e.g. LLVM 16+ `memory(...)` syntax).
-    import re as _re
-    ir_text = _re.sub(r"\s*memory\([^)]*\)", "", ir_text)
-    cpu = _host_cpu()
-    try:
-        asm = subprocess.run(
-            [llc, "-opaque-pointers", "-O3", f"-mcpu={cpu}", "-mattr=+neon",
-             "-filetype=asm", "-o", "-"],
-            input=ir_text, capture_output=True, text=True, timeout=30, check=True,
-        ).stdout
-        (out_path.parent / "asm.txt").write_text(asm)
-        loops = _extract_loops(asm)
-        if not loops:
-            out_path.write_text(
-                f"; mca target cpu: {cpu}\n"
-                "; NO BACKEDGE FOUND in asm — no loop to analyze.\n"
-            )
-            return
-        sections: list[str] = [
-            f"; mca target cpu: {cpu}\n"
-            f"; found {len(loops)} loop(s): {', '.join(n for n, _ in loops)}\n"
-        ]
-        for name, body in loops:
-            report = subprocess.run(
-                [mca, f"-mcpu={cpu}", "-mattr=+neon", "-iterations=100",
-                 "--bottleneck-analysis", "--timeline"],
-                input=body, capture_output=True, text=True, timeout=30, check=True,
-            ).stdout
-            sections.append(f"\n;{'='*72}\n; region: {name}\n;{'='*72}\n{body}\n{report}")
-            (out_path.parent / f"asm.{name}.txt").write_text(body)
-        out_path.write_text("".join(sections))
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        out_path.write_text(f"llvm-mca failed (cpu={cpu}): {e}\nstderr:\n{getattr(e, 'stderr', '')}\n")
+def _select_exprs(target: str | None, all_exprs: list[Expression],
+                  source: str) -> tuple[str, list[Expression]]:
+    """Resolve `target` to (run_label, expressions). target may be:
+    - None: run all exprs (label "all")
+    - a group name like 'polynomials.deg6'
+    - an expression name
+    - a comma-list of expression names
+    """
+    if not target:
+        if not all_exprs:
+            raise SystemExit(f"{source} is empty")
+        return "all", list(all_exprs)
+
+    by_group = [e for e in all_exprs if target in e.groups]
+    if by_group:
+        return target, by_group
+    names = [s.strip() for s in target.split(",") if s.strip()]
+    by_name = [e for e in all_exprs if e.name in names]
+    missing = sorted(set(names) - {e.name for e in by_name})
+    if by_name and not missing:
+        label = "exprs__" + "_".join(sorted(names)) if len(names) > 1 else names[0]
+        return label, by_name
+    raise SystemExit(
+        f"{target!r} matched no group and no expression(s) in {source}")
 
 
-def _run_one(backend: str, expr: Expression, dtype: np.dtype, n_values: list[int],
-             width: int, warmup: int, repeats: int, out_root: Path,
-             stamp: str) -> Path:
-    mod_name, backend_label = BACKENDS[backend]
-    mod = importlib.import_module(mod_name)
+def _run_backend(backend_name: str, expr: Expression, *,
+                 ns: list[int], dtype: np.dtype, width: int,
+                 warmup: int, slot: Path, group_label: str,
+                 ts: str, env_hash: str) -> None:
+    mod = BACKENDS[backend_name]
+    slot.mkdir(parents=True, exist_ok=True)
+    kwargs = {"width": width} if backend_name == "pycr" else {}
 
-    parts = [_slug(expr.name), dtype.name]
-    opts: dict[str, Any] = {}
-    if backend == "pycr":
-        parts.append(f"w{width}")
-        opts["width"] = width
-        opts["threads"] = 1
-    parts.append(stamp)
-    run_dir = out_root / backend_label / "__".join(parts)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "expression.txt").write_text(f"{expr.name}: {expr.source}\n")
-
-    print(f"[{backend_label}] {expr.name} dtype={dtype.name}" + (f" width={width}" if backend == "pycr" else ""))
-    print(f"   -> {run_dir}")
-
-    entries: list[dict[str, Any]] = []
-    artifacts_written = False
-    for n in n_values:
-        print(f"   n={n:>11d}", end="", flush=True)
+    trials: list[dict] = []
+    bar_at = max(1, len(ns) // 10)
+    t_start = time.perf_counter()
+    for i, n in enumerate(ns):
         try:
-            call, artifacts = mod.prepare(expr, dtype=dtype, n=n, **opts)
-            tr = time_callable(call, warmup=warmup, repeats=repeats)
-            entries.append({
-                "n": n,
-                "status": "ok",
-                "min": tr.min, "median": tr.median, "stddev": tr.stddev,
-                "times": tr.times,
-                "throughput_meps": n / tr.min / 1e6,
-            })
-            print(f"   min={tr.min*1e3:9.3f} ms   thru={n/tr.min/1e6:7.1f} ME/s")
-            if not artifacts_written and artifacts:
-                if "cr_tree" in artifacts:
-                    (run_dir / "cr_tree.txt").write_text(artifacts["cr_tree"] + "\n")
-                if "opt_ir" in artifacts:
-                    (run_dir / "opt_ir.txt").write_text(artifacts["opt_ir"])
-                    _try_llvm_mca(artifacts["opt_ir"], run_dir / "llvm_mca.txt")
-                artifacts_written = True
+            call, _ = mod.prepare(expr, dtype=dtype, n=int(n), **kwargs)
+            t = time_callable(call, warmup=warmup, repeats=1)[0]
+            trials.append({"n": int(n), "status": "ok",
+                           "time": t, "throughput_meps": n / t / 1e6})
         except Exception as e:
-            print(f"   error: {e.__class__.__name__}: {e}")
-            entries.append({"n": n, "status": "error",
-                            "error": f"{e.__class__.__name__}: {e}"})
-        (run_dir / "timings.json").write_text(json.dumps({
-            "backend": backend_label,
-            "expression": expr.name,
+            trials.append({"n": int(n), "status": "error",
+                           "error": f"{type(e).__name__}: {e}"})
+        if (i + 1) % bar_at == 0 or i == len(ns) - 1:
+            ok = sum(1 for t in trials if t["status"] == "ok")
+            sys.stdout.write(
+                f"\r   {backend_name:<5} {expr.name:<14} "
+                f"[{i+1:>3}/{len(ns)}] ok={ok}")
+            sys.stdout.flush()
+    elapsed = time.perf_counter() - t_start
+    print(f"   wall={elapsed:5.1f}s")
+
+    (slot / "timings.json").write_text(json.dumps({
+        "slot": {
+            "group": group_label,
+            "ts": ts,
+            "expr": expr.name,
+            "backend": backend_name,
             "source": expr.source,
-            "dtype": dtype.name,
-            "width": width if backend == "pycr" else None,
+            "dtype": str(dtype),
+            "width": width if backend_name == "pycr" else None,
+            "n_min": min(ns),
+            "n_max": max(ns),
+            "n_samples": len(ns),
             "warmup": warmup,
-            "repeats": repeats,
-            "env": _env_metadata(),
-            "results": entries,
-        }, indent=2))
-
-    return run_dir
+        },
+        "env_hash": env_hash,
+        "trials": trials,
+    }, indent=2))
 
 
-def _parse_list(spec: str, cast):
-    return [cast(x) for x in spec.split(",") if x]
+def _run_diags(slot: Path) -> None:
+    meta = layout.read_slot_meta(slot)
+    backend = meta["slot"]["backend"]
+    for name in DIAGS:
+        diag = importlib.import_module(f"benchmarks.diag.{name}")
+        if backend not in diag.SUPPORTED_BACKENDS:
+            continue
+        try:
+            out = diag.run(slot, meta, [])
+            print(f"      diag {name:<10} -> {out.name}")
+        except SystemExit as e:
+            print(f"      diag {name:<10} skipped: {e}")
+        except Exception as e:
+            print(f"      diag {name:<10} ERROR: {type(e).__name__}: {e}")
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--backend", required=True, choices=list(BACKENDS))
+    p = argparse.ArgumentParser(
+        prog="benchmarks.runner",
+        description="Run the benchmark pipeline against an expression group, "
+                    "a comma-list of expression names, or (with no target) "
+                    "every expression in expressions.txt.")
+    p.add_argument("target", nargs="?",
+                   help="group name (e.g. polynomials.deg6), a single expression "
+                        "name, or a comma-list of names. Omit to run all.")
     p.add_argument("--expressions", default="expressions.txt")
-    p.add_argument("--n", default="1000,10000,100000,1000000,10000000",
-                   help="comma-separated input sizes")
-    p.add_argument("--dtype", default="float64",
-                   help="comma-separated numpy dtypes, e.g. float32,float64")
-    p.add_argument("--width", default="4",
-                   help="comma-separated SIMD widths (CR only; ignored otherwise)")
-    p.add_argument("--warmup", type=int, default=1)
-    p.add_argument("--repeats", type=int, default=7)
+    p.add_argument("--backends", default=",".join(BACKENDS),
+                   help="comma-separated subset of " + ",".join(BACKENDS))
+    p.add_argument("--n-min", type=int, default=DEFAULTS["n_min"])
+    p.add_argument("--n-max", type=int, default=DEFAULTS["n_max"])
+    p.add_argument("--n-samples", type=int, default=DEFAULTS["n_samples"])
+    p.add_argument("--spacing", choices=("linear", "log"),
+                   default=DEFAULTS["spacing"])
+    p.add_argument("--dtype", default=DEFAULTS["dtype"])
+    p.add_argument("--width", type=int, default=DEFAULTS["width"])
+    p.add_argument("--warmup", type=int, default=DEFAULTS["warmup"])
     p.add_argument("--out", default="results")
+    p.add_argument("--no-diag", action="store_true")
     args = p.parse_args(argv)
 
-    n_values = _parse_list(args.n, int)
-    dtypes = [np.dtype(d) for d in _parse_list(args.dtype, str)]
-    widths = _parse_list(args.width, int) if args.backend == "pycr" else [0]
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    for b in backends:
+        if b not in BACKENDS:
+            raise SystemExit(f"unknown backend: {b!r}")
 
+    all_exprs = load_expressions(args.expressions)
+    group_label, target = _select_exprs(args.target, all_exprs, args.expressions)
+    ns = _ns(args.spacing, args.n_min, args.n_max, args.n_samples)
+    dtype = np.dtype(args.dtype)
+    ts = layout.new_ts()
     out_root = Path(args.out).resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-    stamp = dt.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    env = _env_metadata()
+    env_h = _env_hash(env)
 
-    exprs = load_expressions(args.expressions)
-    for expr in exprs:
-        for dtype in dtypes:
-            for width in widths:
-                _run_one(args.backend, expr, dtype, n_values, width,
-                         args.warmup, args.repeats, out_root, stamp)
+    run_root = layout.run_dir(out_root, group_label, ts)
+    run_root.mkdir(parents=True, exist_ok=True)
+    (run_root / "env.json").write_text(json.dumps(env, indent=2))
+    (run_root / "manifest.json").write_text(json.dumps({
+        "group": group_label,
+        "ts": ts,
+        "backends": backends,
+        "exprs": [e.name for e in target],
+        "n_min": min(ns), "n_max": max(ns),
+        "n_samples": len(ns), "spacing": args.spacing,
+        "dtype": str(dtype), "width": args.width,
+        "warmup": args.warmup,
+        "diag": (not args.no_diag),
+    }, indent=2))
+
+    print(f"group:    {group_label}")
+    print(f"exprs:    {[e.name for e in target]}")
+    print(f"backends: {backends}")
+    print(f"N:        {len(ns)} samples {args.spacing} [{min(ns)}, {max(ns)}]")
+    print(f"out:      {run_root}\n")
+
+    for expr in target:
+        print(f"--- {expr.name}: {expr.source}")
+        for backend_name in backends:
+            slot = layout.slot_dir(out_root, group_label, ts, expr.name, backend_name)
+            _run_backend(backend_name, expr,
+                         ns=ns, dtype=dtype, width=args.width,
+                         warmup=args.warmup, slot=slot,
+                         group_label=group_label, ts=ts, env_hash=env_h)
+            if not args.no_diag:
+                _run_diags(slot)
+
+    print(f"\ndone -> {run_root}")
 
 
 if __name__ == "__main__":
