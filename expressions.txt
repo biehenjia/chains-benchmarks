@@ -4,13 +4,31 @@
 # `[polynomials.deg6]` belongs to both `polynomials` and `polynomials.deg6`.
 # The runner resolves either name via its positional target arg.
 
-[polynomials.deg3]
-p3a: 3*x**3 + 2*x + 1
-p3b: x**3 - x
 
-[polynomials.deg6]
-p6a: 6*x**6 + 5*x**5 + 4*x**4 + 3*x**3 + 2*x**2 + x + 1
-p6b: x**6 + x**3
 
-[polynomials.deg15]
-p15_headline: 3*x**15 + 4*x**14 + 5*x**13 + 6*x**12 + 7*x**11 + 8*x**10 + 9*x**9 + 7*x**8 + 6*x**7 + 13*x**6 + 12*x**5 + 6*x**4 + 3*x**3 + 8*x**2 + 17*x + 1
+[poly_dense]
+poly5t1: 2*x**5
+poly10t1: 2*x**10
+poly5t5: 2*x**5 + 3*x**4 + 5*x**3 + 7*x**2 + 11*x + 13
+poly10t10: 2*x**10 + 3*x**9 + 5*x**8 + 7*x**7 + 11*x**6 + 13*x**5 + 17*x**4 + 19*x**3 + 23*x**2 + 29*x + 31 
+
+[poly_2d]
+poly2t2d2: 2*x**2 + 3*x + 5*y**2 + 7*y
+poly5t5d2: 2*x**5 + 3*x**4 + 5*x**3 + 7*x**2 + 11*x + 13 + 2*y**5 + 3*y**4 + 5*y**3 + 7*y**2 + 11*y
+
+[poly_3d]
+poly2t2d3: 2*x**2 + 3*x + 5*y**2 + 7*y + 11*z**2 + 13*z + 1
+
+[exp]
+exp_q1: exp(x**3 +3*x**2 - 3*x + 1) * 2**(-x**2 + 2*x - 1)
+exp2: 2**x
+
+[trig_dense]
+trig5: sin(2*x**5+3*x**4+5*x**3+7*x**2+11*x+13)
+
+[smoke]
+single: x
+
+[mixed]
+trigexp: exp(0.25*x**2-0.3*y**2)*cos(0.3*x**3+0.5*x**2+2*x*y-0.5*y**2)
+cosexp: cos(20*x)*exp(x**2)

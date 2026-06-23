@@ -11,6 +11,10 @@ from ._common import make_inputs
 
 NAME = "numba"
 
+
+def supports(expr: Expression) -> str | None:
+    return None
+
 _SCALAR_NS_SRC = (
     "from math import sin, cos, tan, exp, log, sqrt\n"
     "from builtins import abs\n"

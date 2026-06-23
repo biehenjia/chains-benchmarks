@@ -101,8 +101,8 @@ p6b: x**6 + x**3
 ```
 
 Free variables: `x`, `y`, `z` (each bound to `linspace(0, 1, N)`).
-Allowed functions: `sin cos tan exp log sqrt abs`. pycr will raise
-`Unsupported` for anything outside polynomial/CR territory.
+Allowed functions: `sin cos tan exp log sqrt abs`. All three backends
+support these; pycr lowers them via `getattr(pycr, <name>)`.
 
 ## Diagnostics (after-the-fact)
 

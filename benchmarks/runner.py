@@ -141,25 +141,31 @@ def _run_backend(backend_name: str, expr: Expression, *,
     kwargs = {"width": width} if backend_name == "pycr" else {}
 
     trials: list[dict] = []
-    bar_at = max(1, len(ns) // 10)
-    t_start = time.perf_counter()
-    for i, n in enumerate(ns):
-        try:
-            call, _ = mod.prepare(expr, dtype=dtype, n=int(n), **kwargs)
-            t = time_callable(call, warmup=warmup, repeats=1)[0]
-            trials.append({"n": int(n), "status": "ok",
-                           "time": t, "throughput_meps": n / t / 1e6})
-        except Exception as e:
-            trials.append({"n": int(n), "status": "error",
-                           "error": f"{type(e).__name__}: {e}"})
-        if (i + 1) % bar_at == 0 or i == len(ns) - 1:
-            ok = sum(1 for t in trials if t["status"] == "ok")
-            sys.stdout.write(
-                f"\r   {backend_name:<5} {expr.name:<14} "
-                f"[{i+1:>3}/{len(ns)}] ok={ok}")
-            sys.stdout.flush()
-    elapsed = time.perf_counter() - t_start
-    print(f"   wall={elapsed:5.1f}s")
+    skip_reason = mod.supports(expr)
+    if skip_reason:
+        trials = [{"n": int(n), "status": "skipped", "reason": skip_reason}
+                  for n in ns]
+        print(f"   {backend_name:<5} {expr.name:<14} skipped: {skip_reason}")
+    else:
+        bar_at = max(1, len(ns) // 10)
+        t_start = time.perf_counter()
+        for i, n in enumerate(ns):
+            try:
+                call, _ = mod.prepare(expr, dtype=dtype, n=int(n), **kwargs)
+                t = time_callable(call, warmup=warmup, repeats=1)[0]
+                trials.append({"n": int(n), "status": "ok",
+                               "time": t, "throughput_meps": n / t / 1e6})
+            except Exception as e:
+                trials.append({"n": int(n), "status": "error",
+                               "error": f"{type(e).__name__}: {e}"})
+            if (i + 1) % bar_at == 0 or i == len(ns) - 1:
+                ok = sum(1 for t in trials if t["status"] == "ok")
+                sys.stdout.write(
+                    f"\r   {backend_name:<5} {expr.name:<14} "
+                    f"[{i+1:>3}/{len(ns)}] ok={ok}")
+                sys.stdout.flush()
+        elapsed = time.perf_counter() - t_start
+        print(f"   wall={elapsed:5.1f}s")
 
     (slot / "timings.json").write_text(json.dumps({
         "slot": {
@@ -182,6 +188,8 @@ def _run_backend(backend_name: str, expr: Expression, *,
 
 def _run_diags(slot: Path) -> None:
     meta = layout.read_slot_meta(slot)
+    if not any(t.get("status") == "ok" for t in meta.get("trials", [])):
+        return  # nothing to diagnose
     backend = meta["slot"]["backend"]
     for name in DIAGS:
         diag = importlib.import_module(f"benchmarks.diag.{name}")

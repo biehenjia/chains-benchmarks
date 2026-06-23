@@ -10,6 +10,10 @@ from ._common import make_inputs
 
 NAME = "numpy"
 
+
+def supports(expr: Expression) -> str | None:
+    return None
+
 _NS = {
     "sin": np.sin, "cos": np.cos, "tan": np.tan,
     "exp": np.exp, "log": np.log, "sqrt": np.sqrt, "abs": np.abs,

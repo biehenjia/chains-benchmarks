@@ -11,6 +11,13 @@ from ..ast_compile import BinOp, Call, Expression, Num, UnaryOp, Var
 NAME = "pycr"
 
 
+def supports(expr: Expression) -> str | None:
+    """Return None if the backend can run this expression, else a reason."""
+    if not expr.free_vars:
+        return "pycr requires at least one bound variable"
+    return None
+
+
 class Unsupported(Exception):
     pass
 
@@ -31,7 +38,11 @@ def lower_to_pycr(tree: object, pycr_mod):
     if isinstance(tree, UnaryOp) and tree.op == "neg":
         return pycr_mod.CRnum(-1.0) * lower_to_pycr(tree.operand, pycr_mod)
     if isinstance(tree, Call):
-        raise Unsupported(f"pycr: function {tree.func!r} not supported")
+        fn = getattr(pycr_mod, tree.func, None)
+        if fn is not None:
+            return fn(lower_to_pycr(tree.arg, pycr_mod))
+        from ..ast_compile import to_python_source
+        return pycr_mod.parse(f"{tree.func}({to_python_source(tree.arg)})")
     raise Unsupported(f"pycr: node {type(tree).__name__} not supported")
 
 
@@ -52,9 +63,11 @@ def prepare(expr: Expression, *, dtype: np.dtype, n: int,
             ) -> tuple[Callable[[], np.ndarray], dict[str, Any]]:
     fn, debug_text = compile_with_debug(expr, dtype=dtype, width=width,
                                         threads=threads)
-    binds = {v: (0.0, 1.0, n) for v in expr.free_vars}
-    if not binds:
+    if not expr.free_vars:
         raise Unsupported("pycr: constant expression has no bound variables")
+    nvars = len(expr.free_vars)
+    n_per = max(1, int(round(n ** (1.0 / nvars))))
+    binds = {v: (0.0, 1.0, n_per) for v in expr.free_vars}
     bound = fn.bind(**binds)
 
     def call():
