@@ -9,22 +9,30 @@ CR tree) captured automatically for every slot.
 
 ```sh
 docker compose build
-docker compose run --rm bench                       # everything in expressions.txt
-docker compose run --rm bench polynomials.deg6      # one group
-docker compose run --rm bench polynomials           # group + subgroups (prefix match)
-docker compose run --rm bench poly                  # one expression by name
-docker compose run --rm bench p3a,p6a               # explicit comma list
-ls results/<group_or_label>/<ts>/
+docker compose up notebook        # Jupyter on http://localhost:8888
+# in a notebook cell:
+from benchmarks import run
+run()                              # everything in expressions.txt
+run("polynomials.deg6")           # one group
+run("polynomials")                # group + subgroups (prefix match)
+run("p3a,p6a")                    # explicit comma list
+```
+
+Results land under `results/<group_or_label>/<ts>/`. To invoke the API outside
+a notebook:
+
+```sh
+docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
 ```
 
 Compose services:
 
-| service  | what runs                              | example                                                  |
-|----------|----------------------------------------|----------------------------------------------------------|
-| `bench`  | `python -m benchmarks.runner`          | `docker compose run --rm bench polynomials.deg6` |
-| `diag`   | `python -m benchmarks.diag`            | `docker compose run --rm diag ir_opt results/.../slot/`  |
-| `py`     | bare `python` for one-offs             | `docker compose run --rm py -m benchmarks.experiments.cache_residency` |
-| `shell`  | interactive bash                       | `docker compose run --rm shell`                          |
+| service    | what runs                                   |
+|------------|---------------------------------------------|
+| `notebook` | Jupyter Lab (primary entry point)           |
+| `py`       | bare `python` for ad-hoc API calls          |
+| `diag`     | `python -m benchmarks.diag`                 |
+| `shell`    | interactive bash                            |
 
 ## How it works
 
@@ -62,28 +70,33 @@ results/<group>/<ts>/
         cr_tree.txt
 ```
 
-## CLI
+## API
 
-```
-python -m benchmarks.runner                          # all exprs
-python -m benchmarks.runner polynomials.deg6         # one group
-python -m benchmarks.runner p3a,p6a                  # comma list of expr names
+```python
+from benchmarks import run
+
+run()                                        # all exprs
+run("polynomials.deg6")                      # one group
+run("p3a,p6a")                               # comma list of expr names
+run("polynomials.deg6", backends=["pycr"], diag=False)
 ```
 
-| flag             | default     | what it does                                   |
-|------------------|-------------|------------------------------------------------|
-| `target` (pos)   | all exprs   | group name, expression name, or comma-list     |
-| `--backends`     | all three   | comma subset of `numpy,numba,pycr`             |
-| `--n-min`        | `10000`     | smallest N in the sweep                        |
-| `--n-max`        | `1000000`   | largest N                                      |
-| `--n-samples`    | `100`       | number of sample Ns                            |
-| `--spacing`      | `linear`    | `linear` or `log`                              |
-| `--dtype`        | `float64`   | numpy dtype string                             |
-| `--width`        | `4`         | pycr SIMD width                                |
-| `--warmup`       | `1`         | warmup calls before each timed call            |
-| `--no-diag`      | off         | skip auto-diagnostics (faster iteration)       |
-| `--expressions`  | `expressions.txt` | path to expression file                  |
-| `--out`          | `results`   | results root                                   |
+`run()` returns the run directory path.
+
+| parameter     | default       | what it does                              |
+|---------------|---------------|-------------------------------------------|
+| `target`      | `None` (all)  | group name, expression name, or comma-list |
+| `backends`    | all three     | subset of `["numpy", "numba", "pycr"]`    |
+| `n_min`       | `10_000`      | smallest N in the sweep                   |
+| `n_max`       | `1_000_000`   | largest N                                 |
+| `n_samples`   | `100`         | number of sample Ns                       |
+| `spacing`     | `"linear"`    | `"linear"` or `"log"`                     |
+| `dtype`       | `"float64"`   | numpy dtype string                        |
+| `width`       | `4`           | pycr SIMD width                           |
+| `warmup`      | `1`           | warmup calls before each timed call       |
+| `diag`        | `True`        | run auto-diagnostics after each slot      |
+| `expressions` | `"expressions.txt"` | path to expression file             |
+| `out`         | `"results"`   | results root                              |
 
 ## Expressions and groups
 
@@ -181,7 +194,7 @@ benchmarks/
   timing.py            # one timer used everywhere
   artifacts.py         # stdio capture, section extraction
   layout.py            # path conventions for results/
-  runner.py            # THE entry point
+  runner.py            # the run() entry point (importable; no CLI)
   runners/
     numpy.py  numba.py  pycr.py   # backend prepare() functions
   diag/

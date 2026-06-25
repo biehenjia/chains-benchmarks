@@ -1,10 +1,9 @@
 # Usage:
 #   docker compose build
-#   docker compose run --rm bench --group polynomials.deg6
-#   docker compose run --rm bench --exprs poly --no-diag
+#   docker compose up notebook                           # Jupyter on :8888 (primary)
+#   docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
 #   docker compose run --rm diag list
 #   docker compose run --rm diag ir_opt results/.../slot/
-#   docker compose run --rm py    python -m benchmarks.experiments.cache_residency
 #   docker compose run --rm shell                        # interactive shell
 
 x-bench-base: &bench-base
@@ -25,34 +24,18 @@ x-bench-base: &bench-base
     - ./expressions.txt:/app/expressions.txt:ro
 
 services:
-  # Default: runner. Pass runner flags directly. No args = run all expressions.
-  bench:
-    <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.runner"]
-    command: []
-
   # Diagnostic dispatcher. Pass diag args directly.
   diag:
     <<: *bench-base
     entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.diag"]
     command: ["list"]
 
-  # Generic Python entrypoint for one-offs (experiments, etc.).
+  # Generic Python entrypoint. Use to run the benchmark API directly, e.g.
+  #   docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
   py:
     <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh"]
-    command: ["python"]
-
-  # Dev variant: bind-mounts ./benchmarks so edits show up without rebuild.
-  # YAML merge keys can't append to a list, so we restate all three volumes.
-  dev:
-    <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.runner"]
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "python"]
     command: []
-    volumes:
-      - ./results:/app/results
-      - ./expressions.txt:/app/expressions.txt:ro
-      - ./benchmarks:/app/benchmarks:ro
 
   # Jupyter Lab on http://localhost:8888 (no token by default — local use).
   # notebooks/ is bind-mounted so saves persist.

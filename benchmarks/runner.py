@@ -1,28 +1,23 @@
-"""Unified runner: target an expression group, run all backends, capture all diagnostics.
+"""Unified runner: target an expression group, run all backends, capture diagnostics.
 
-Protocol
---------
-For each expression in the chosen group:
-  for each backend in {numpy, numba, pycr}:
-    time 100 calls at 100 N values linearly spaced from --n-min to --n-max
-    capture all applicable diagnostics into the slot's diag/ folder
+For each expression in the chosen target, for each backend in {numpy, numba, pycr},
+time the call across `n_samples` problem sizes between `n_min` and `n_max`, and
+capture applicable diagnostics into the slot's diag/ folder.
 
-Output:
+Output layout:
   results/<group>/<ts>/
     env.json
     <expr>/<backend>/
       timings.json
       diag/ir_opt.ll  ir_unopt.ll  asm.s  mca.txt  cr_tree.txt  ...
 
-Usage
------
-    python -m benchmarks.runner --group polynomials.deg6
-    python -m benchmarks.runner --exprs poly,p6a
-    python -m benchmarks.runner --group polynomials --no-diag
+Usage (notebook / Python):
+    from benchmarks import run
+    run("polynomials.deg6")
+    run(target="p3a,p6a", diag=False)
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import importlib
 import json
@@ -96,7 +91,7 @@ def _ns(spacing: str, n_min: int, n_max: int, n_samples: int) -> list[int]:
     elif spacing == "log":
         arr = np.logspace(np.log10(n_min), np.log10(n_max), n_samples)
     else:
-        raise SystemExit(f"unknown spacing: {spacing!r}")
+        raise ValueError(f"unknown spacing: {spacing!r}")
     seen, out = set(), []
     for x in arr:
         v = max(1, int(round(float(x))))
@@ -116,7 +111,7 @@ def _select_exprs(target: str | None, all_exprs: list[Expression],
     """
     if not target:
         if not all_exprs:
-            raise SystemExit(f"{source} is empty")
+            raise ValueError(f"{source} is empty")
         return "all", list(all_exprs)
 
     by_group = [e for e in all_exprs if target in e.groups]
@@ -128,7 +123,7 @@ def _select_exprs(target: str | None, all_exprs: list[Expression],
     if by_name and not missing:
         label = "exprs__" + "_".join(sorted(names)) if len(names) > 1 else names[0]
         return label, by_name
-    raise SystemExit(
+    raise ValueError(
         f"{target!r} matched no group and no expression(s) in {source}")
 
 
@@ -204,41 +199,37 @@ def _run_diags(slot: Path) -> None:
             print(f"      diag {name:<10} ERROR: {type(e).__name__}: {e}")
 
 
-def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(
-        prog="benchmarks.runner",
-        description="Run the benchmark pipeline against an expression group, "
-                    "a comma-list of expression names, or (with no target) "
-                    "every expression in expressions.txt.")
-    p.add_argument("target", nargs="?",
-                   help="group name (e.g. polynomials.deg6), a single expression "
-                        "name, or a comma-list of names. Omit to run all.")
-    p.add_argument("--expressions", default="expressions.txt")
-    p.add_argument("--backends", default=",".join(BACKENDS),
-                   help="comma-separated subset of " + ",".join(BACKENDS))
-    p.add_argument("--n-min", type=int, default=DEFAULTS["n_min"])
-    p.add_argument("--n-max", type=int, default=DEFAULTS["n_max"])
-    p.add_argument("--n-samples", type=int, default=DEFAULTS["n_samples"])
-    p.add_argument("--spacing", choices=("linear", "log"),
-                   default=DEFAULTS["spacing"])
-    p.add_argument("--dtype", default=DEFAULTS["dtype"])
-    p.add_argument("--width", type=int, default=DEFAULTS["width"])
-    p.add_argument("--warmup", type=int, default=DEFAULTS["warmup"])
-    p.add_argument("--out", default="results")
-    p.add_argument("--no-diag", action="store_true")
-    args = p.parse_args(argv)
+def run(
+    target: str | None = None,
+    *,
+    backends: list[str] | tuple[str, ...] | None = None,
+    expressions: str = "expressions.txt",
+    n_min: int = DEFAULTS["n_min"],
+    n_max: int = DEFAULTS["n_max"],
+    n_samples: int = DEFAULTS["n_samples"],
+    spacing: str = DEFAULTS["spacing"],
+    dtype: str = DEFAULTS["dtype"],
+    width: int = DEFAULTS["width"],
+    warmup: int = DEFAULTS["warmup"],
+    out: str | Path = "results",
+    diag: bool = True,
+) -> Path:
+    """Run the benchmark pipeline. Returns the run directory.
 
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    `target` selects expressions: a group name (e.g. "polynomials.deg6"),
+    a single expression name, a comma-list of names, or None for all.
+    """
+    backends = list(backends) if backends is not None else list(BACKENDS)
     for b in backends:
         if b not in BACKENDS:
-            raise SystemExit(f"unknown backend: {b!r}")
+            raise ValueError(f"unknown backend: {b!r}")
 
-    all_exprs = load_expressions(args.expressions)
-    group_label, target = _select_exprs(args.target, all_exprs, args.expressions)
-    ns = _ns(args.spacing, args.n_min, args.n_max, args.n_samples)
-    dtype = np.dtype(args.dtype)
+    all_exprs = load_expressions(expressions)
+    group_label, target_exprs = _select_exprs(target, all_exprs, expressions)
+    ns = _ns(spacing, n_min, n_max, n_samples)
+    dtype_obj = np.dtype(dtype)
     ts = layout.new_ts()
-    out_root = Path(args.out).resolve()
+    out_root = Path(out).resolve()
     env = _env_metadata()
     env_h = _env_hash(env)
 
@@ -249,33 +240,30 @@ def main(argv: list[str] | None = None) -> None:
         "group": group_label,
         "ts": ts,
         "backends": backends,
-        "exprs": [e.name for e in target],
+        "exprs": [e.name for e in target_exprs],
         "n_min": min(ns), "n_max": max(ns),
-        "n_samples": len(ns), "spacing": args.spacing,
-        "dtype": str(dtype), "width": args.width,
-        "warmup": args.warmup,
-        "diag": (not args.no_diag),
+        "n_samples": len(ns), "spacing": spacing,
+        "dtype": str(dtype_obj), "width": width,
+        "warmup": warmup,
+        "diag": diag,
     }, indent=2))
 
     print(f"group:    {group_label}")
-    print(f"exprs:    {[e.name for e in target]}")
+    print(f"exprs:    {[e.name for e in target_exprs]}")
     print(f"backends: {backends}")
-    print(f"N:        {len(ns)} samples {args.spacing} [{min(ns)}, {max(ns)}]")
+    print(f"N:        {len(ns)} samples {spacing} [{min(ns)}, {max(ns)}]")
     print(f"out:      {run_root}\n")
 
-    for expr in target:
+    for expr in target_exprs:
         print(f"--- {expr.name}: {expr.source}")
         for backend_name in backends:
             slot = layout.slot_dir(out_root, group_label, ts, expr.name, backend_name)
             _run_backend(backend_name, expr,
-                         ns=ns, dtype=dtype, width=args.width,
-                         warmup=args.warmup, slot=slot,
+                         ns=ns, dtype=dtype_obj, width=width,
+                         warmup=warmup, slot=slot,
                          group_label=group_label, ts=ts, env_hash=env_h)
-            if not args.no_diag:
+            if diag:
                 _run_diags(slot)
 
     print(f"\ndone -> {run_root}")
-
-
-if __name__ == "__main__":
-    main()
+    return run_root
