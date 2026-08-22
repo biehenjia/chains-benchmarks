@@ -1,0 +1,46 @@
+Bootstrap: docker
+From: python:3.11-slim-bookworm
+
+# mcr_1999 adapter image (C interpreter, vendored core.c/core.h +
+# cmcr_dump.c driver), Apptainer build. Translated 1:1 from
+# engines/mcr_1999/Dockerfile. The Dockerfile uses a debian:bookworm-slim
+# builder stage + python:3.11-slim-bookworm runtime stage; here we just use
+# the python base throughout (it already has apt/gcc available) since the
+# runtime needs python3 anyway and single-stage HPC image size isn't a
+# concern. Build FROM the repo root:
+#   apptainer build cluster/sifs/mcr_1999.sif cluster/defs/mcr_1999.def
+# (see cluster/build_sifs.sh).
+
+%files
+    engines/mcr_1999/cmcr_dump.c /build/cmcr_dump.c
+    engines/mcr_1999/vendor/upstream/core.c /build/core.c
+    engines/mcr_1999/vendor/upstream/core.h /build/core.h
+    engines/mcr_1999/adapter.py /app/adapter.py
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        && rm -rf /var/lib/apt/lists/*
+
+    cd /build
+    # NOTE: upstream build.sh uses `-O3 -march=native`. -march=native pins to
+    # the BUILD machine's CPU features, which breaks portability/
+    # reproducibility across build vs run hosts (and login vs compute nodes
+    # on the cluster) -- dropped in favor of plain -O3, matching
+    # engines/mcr_1999/Dockerfile's own choice.
+    gcc -O3 -Wall -Wno-unused-result \
+        -I. cmcr_dump.c core.c \
+        -o cmcr_dump -lm
+
+    mkdir -p /app
+    cp /build/cmcr_dump /app/cmcr_dump
+    chmod +x /app/adapter.py /app/cmcr_dump
+    mkdir -p /work
+
+%environment
+    export PYTHONDONTWRITEBYTECODE=1
+    export PYTHONUNBUFFERED=1
+
+%runscript
+    exec python3 /app/adapter.py "$@"

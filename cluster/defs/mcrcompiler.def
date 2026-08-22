@@ -1,0 +1,54 @@
+Bootstrap: docker
+From: eclipse-temurin:21-jdk
+
+# mcrcompiler adapter image (Java, BCEL bytecode + java-source backends),
+# Apptainer build. Translated 1:1 from engines/mcrcompiler/Dockerfile.
+# Unlike the Dockerfile (JDK builder stage -> JRE + apt-installed python3
+# runtime stage), this stays on the JDK base throughout -- simpler single
+# stage, and JDK is a superset of JRE so `java`/javac both work fine; only
+# python3 needs adding via apt. Build FROM the repo root:
+#   apptainer build cluster/sifs/mcrcompiler.sif cluster/defs/mcrcompiler.def
+# (see cluster/build_sifs.sh).
+
+%files
+    engines/mcrcompiler/vendor/ia_math /build/vendor/ia_math
+    engines/mcrcompiler/vendor/upstream /build/vendor/upstream
+    engines/mcrcompiler/lib /build/lib
+    engines/mcrcompiler/MCRAdapter.java /build/MCRAdapter.java
+    engines/mcrcompiler/adapter.py /app/adapter.py
+    engines/mcrcompiler/lib /app/lib
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        && rm -rf /var/lib/apt/lists/*
+
+    cd /build
+    mkdir -p classes
+
+    # Step 1: vendored interval library (package net.sourceforge.interval.ia_math)
+    javac -d classes vendor/ia_math/*.java
+
+    # Step 2: vendored upstream mcrcompiler (package mcrcompiler), GUI/CUP
+    # files already excluded when vendoring (see engines/mcrcompiler/vendor/upstream/).
+    javac -Xlint:none -nowarn -d classes \
+        -cp "classes:lib/bcel.jar:lib/commons-lang3-3.17.0.jar" \
+        vendor/upstream/*.java
+
+    # Step 3: MCRAdapter driver
+    javac -d classes \
+        -cp "classes:lib/bcel.jar:lib/commons-lang3-3.17.0.jar" \
+        MCRAdapter.java
+
+    mkdir -p /app
+    cp -r /build/classes /app/classes
+    chmod +x /app/adapter.py
+    mkdir -p /work
+
+%environment
+    export PYTHONDONTWRITEBYTECODE=1
+    export PYTHONUNBUFFERED=1
+
+%runscript
+    exec python3 /app/adapter.py "$@"

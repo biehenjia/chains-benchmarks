@@ -1,213 +1,171 @@
-# chains_benchmarks
+# chains benchmarks
 
-Single-command throughput comparison of **numpy**, **numba**, and
-[**pycr**](https://github.com/biehenjia/chains) on scalar math expressions,
-with all compiler-level diagnostics (LLVM IR, assembly, llvm-mca, pycr's
-CR tree) captured automatically for every slot.
+Multi-engine benchmark harness comparing four CR (chains-of-recurrences)
+implementations on a shared expression corpus, containerized as one Docker
+image per engine toolchain.
 
-## Quick start
+Ported from the host-native harness at `../results/` (sibling project in the
+`chains/` monorepo) — same adapter contract, same corpus, same downstream
+analysis tools, but each engine now runs in its own container instead of
+directly on the host.
+
+## Engines
+
+| slot                        | container image        | language / backend                  |
+|------------------------------|------------------------|--------------------------------------|
+| `pycr_engine`                 | `pycr_engine`           | Python + LLVM (llvmlite)             |
+| `mcr_1999`                    | `mcr_1999`               | C (plain interpreter)                |
+| `mcrcompiler_byte`            | `mcrcompiler`            | Java, BCEL bytecode                  |
+| `mcrcompiler_java`            | `mcrcompiler`            | Java, emit-source + javac            |
+| `mcrcompiler_java_interval`   | `mcrcompiler`            | Java, interval arithmetic (ia_math)  |
+
+`chains++` is vendored but **inert** — its upstream is currently being fixed,
+so it has no Dockerfile and isn't wired into `docker-compose.yml` or
+`harness/registry.py`. Its files live at `engines/chains++/` for when it's
+ready; see `engines/chains++/STATUS.md`.
+
+## Layout
+
+```
+benchmarks/
+  README.md
+  pyproject.toml            # host-side coordinator deps (numpy/sympy/mpmath)
+  bench.py                  # one-shot: dispatch -> compare -> reference -> combined -> timings
+  expressions/
+    corpus.txt               # canonical expression corpus
+  harness/
+    CONTRACT.md               # the adapter contract (must-read)
+    registry.py                # engine slot -> docker-compose service + dialect
+    rewrite.py                 # canonical -> engine-dialect expression rewriter
+    parse_corpus.py            # expressions/corpus.txt reader
+    run.py                     # dispatcher: docker compose run per (engine, expr)
+    compare.py                 # pairwise cross-engine values comparison
+    reference.py                # symbolic ground truth (sympy + mpmath)
+    combined.py                 # wide per-(engine,expr) join
+    timings.py                  # timings pivot + markdown report
+  engines/
+    pycr_engine/{adapter.py, Dockerfile}
+    mcr_1999/{adapter.py, cmcr_dump.c, vendor/upstream/{core.c,core.h}, Dockerfile}
+    mcrcompiler/{adapter.py, MCRAdapter.java, vendor/{upstream,ia_math}, lib/*.jar, Dockerfile}
+    chains++/{STATUS.md, adapter.py, bench_dump.cpp, CMakeLists.txt}   # inert, no Dockerfile
+  docker/
+    coordinator.Dockerfile     # thin python image for analysis steps
+    entrypoint.sh               # optional taskset CPU-pinning wrapper
+  docker-compose.yml
+  results/                    # OUTPUT root (fresh/empty), mounted at /work in
+                                # every engine container. runs/<ts>_<label>/...
+```
+
+`results/` here is just the run-artifacts output directory this harness
+writes into — unrelated to the sibling `../results/` project it was ported
+from.
+
+## Building
 
 ```sh
 docker compose build
-docker compose up notebook        # Jupyter on http://localhost:8888
-# in a notebook cell:
-from benchmarks import run
-run()                              # everything in expressions.txt
-run("polynomials.deg6")           # one group
-run("polynomials")                # group + subgroups (prefix match)
-run("p3a,p6a")                    # explicit comma list
 ```
 
-Results land under `results/<group_or_label>/<ts>/`. To invoke the API outside
-a notebook:
+Builds three independent engine images (`pycr_engine`, `mcr_1999`,
+`mcrcompiler`) plus the `coordinator` image. Each engine's toolchain (LLVM,
+gcc, JDK) is fully contained in its own image — no shared base beyond the
+adapter contract.
 
-```sh
-docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
+## Running
+
+`bench.py` and `harness/run.py` run **on the host** (stdlib-only) and
+dispatch each engine via `docker compose run --rm -T <service> <job> <outdir>`,
+reproducing the adapter contract exactly. `./results` is mounted at `/work`
+inside every engine container so job.json / result.json / values.f64 are
+visible on both sides.
+
+```bash
+./bench.py                                          # full corpus x all engines
+./bench.py --exprs poly5t1,exp2                     # subset by id
+./bench.py --engines pycr_engine,mcr_1999            # subset by engine
+./bench.py --sections poly_2d --repeats 3            # subset by section
+./bench.py --exprs poly5t1 --domain 'x=0.0,0.001,10000'
 ```
 
-Compose services:
+`bench.py` runs `harness/{run,compare,reference,combined,timings}.py` in
+sequence and emits `results/runs/<ts>_<label>/{summary,compare,reference,combined}.csv`
++ `report.md`. Skip a step with `--skip compare` / `--skip reference` etc.
 
-| service    | what runs                                   |
-|------------|---------------------------------------------|
-| `notebook` | Jupyter Lab (primary entry point)           |
-| `py`       | bare `python` for ad-hoc API calls          |
-| `diag`     | `python -m benchmarks.diag`                 |
-| `shell`    | interactive bash                            |
+**Individual tools** (call directly on the host, or via the coordinator
+container if you don't have numpy/sympy/mpmath installed locally):
 
-## How it works
+```bash
+harness/run.py --label myrun
+harness/compare.py results/runs/<ts>_myrun
+harness/reference.py results/runs/<ts>_myrun
+harness/combined.py results/runs/<ts>_myrun
+harness/timings.py results/runs/<ts>_myrun --md
 
-One run targets one **expression group** (a section from `expressions.txt`).
-For each expression in the group, for each backend, the runner times **one
-warmed-up call at each of 100 N values linearly spaced from 10⁴ to 10⁶**,
-then captures every diagnostic the backend supports.
+# equivalently, via the coordinator image:
+docker compose run --rm coordinator harness/compare.py /app/results/runs/<ts>_myrun
+```
 
-You get a complete throughput-vs-N curve per (expression, backend), plus the
-IR / asm / mca / CR-tree artifacts that explain it.
+## Expression dialects
+
+Canonical corpus form is sympy-style: `**` for power, `sin/cos/tan/cot/exp/log`,
+free vars `x`, `y`, `z`, `t`. Per-engine rewrites live in `harness/rewrite.py`:
+
+- `sympy` dialect (pycr_engine): passthrough
+- `mcr` dialect (mcr_1999, both mcrcompiler slots): `**` -> `^`, whitespace stripped
+
+## Python API
+
+For interactive/ad-hoc use (notebook, REPL) without going through `bench.py`'s
+CLI pipeline, `harness/api.py` builds a job, dispatches it via the active
+backend, and returns the parsed `result.json` directly:
+
+```python
+from harness.api import run_engine, run_many, load_values
+
+r = run_engine("pycr_engine", "sin(x)**2 + cos(x)**2", domain={"x": (0.0, 0.01, 1000)})
+r["timings_ns"]["eval_median"]
+
+# same expression against several engines at once
+results = run_many(["pycr_engine", "mcr_1999"], "2*x**5", domain={"x": (0.0, 0.01, 100)})
+
+# load the raw values.f64 for one of them
+values = load_values(r, r["_outdir"])
+```
+
+If `domain` is omitted, free vars are inferred from the expression (via
+`harness/rewrite.py::free_vars`) and a small default grid is used. Artifacts
+are written under `results/runs/<ts>_api/<slot>/<synthetic expr id>/`, the
+same layout `harness/run.py` uses, so they're inspectable with
+`harness/compare.py` etc. exactly like a normal run.
+
+## Cluster (Slurm + Apptainer)
+
+The same adapters also run as Apptainer containers dispatched via Slurm, for
+use on Nibi or another Alliance cluster (no Docker daemon there). See
+`cluster/README.md` for one-time setup (`cluster/build_sifs.sh`) and job
+submission (`sbatch cluster/submit.sbatch --exprs ... --engines ...`).
+Backend selection is via the `BENCH_BACKEND` env var (`docker` | `apptainer`,
+auto-detected if unset) — see `harness/backend.py`.
 
 ## Output layout
 
 ```
-results/<group>/<ts>/
-  env.json            # machine + library env, captured once per run
-  manifest.json       # run parameters (backends, N grid, dtype, etc.)
-  <expr>/
-    numpy/
-      timings.json    # 100 trials (one per N): {n, time, throughput_meps}
-      diag/           # diagnostics that apply to numpy
-    numba/
-      timings.json
-      diag/
-        ir_opt.ll
-        asm.s
-        mca.txt
-    pycr/
-      timings.json
-      diag/
-        ir_unopt.ll
-        ir_opt.ll
-        asm.s
-        mca.txt
-        cr_tree.txt
+results/runs/<ts>_<label>/
+  manifest.json
+  summary.csv
+  compare.csv          # after harness/compare.py
+  reference.csv        # after harness/reference.py
+  combined.csv          # after harness/combined.py
+  report.md             # after harness/timings.py --md
+  <engine_slot>/<expr_id>/
+    job.json
+    result.json
+    values.f64
+    stderr.log
 ```
 
-## API
-
-```python
-from benchmarks import run
-
-run()                                        # all exprs
-run("polynomials.deg6")                      # one group
-run("p3a,p6a")                               # comma list of expr names
-run("polynomials.deg6", backends=["pycr"], diag=False)
-```
-
-`run()` returns the run directory path.
-
-| parameter     | default       | what it does                              |
-|---------------|---------------|-------------------------------------------|
-| `target`      | `None` (all)  | group name, expression name, or comma-list |
-| `backends`    | all three     | subset of `["numpy", "numba", "pycr"]`    |
-| `n_min`       | `10_000`      | smallest N in the sweep                   |
-| `n_max`       | `1_000_000`   | largest N                                 |
-| `n_samples`   | `100`         | number of sample Ns                       |
-| `spacing`     | `"linear"`    | `"linear"` or `"log"`                     |
-| `dtype`       | `"float64"`   | numpy dtype string                        |
-| `width`       | `4`           | pycr SIMD width                           |
-| `warmup`      | `1`           | warmup calls before each timed call       |
-| `diag`        | `True`        | run auto-diagnostics after each slot      |
-| `expressions` | `"expressions.txt"` | path to expression file             |
-| `out`         | `"results"`   | results root                              |
-
-## Expressions and groups
-
-`expressions.txt` uses `[group.subgroup]` section headers. An expression
-under `[polynomials.deg6]` belongs to both `polynomials` and
-`polynomials.deg6`, so `bench polynomials` selects all degrees.
-
-```
-[polynomials.deg3]
-p3a: 3*x**3 + 2*x + 1
-
-[polynomials.deg6]
-p6a: 6*x**6 + 5*x**5 + ... + 1
-p6b: x**6 + x**3
-```
-
-Free variables: `x`, `y`, `z` (each bound to `linspace(0, 1, N)`).
-Allowed functions: `sin cos tan exp log sqrt abs`. All three backends
-support these; pycr lowers them via `getattr(pycr, <name>)`.
-
-## Diagnostics (after-the-fact)
-
-The runner captures diagnostics automatically. To re-run one against an
-existing slot:
-
-```
-python -m benchmarks.diag list                       # what's available
-python -m benchmarks.diag <name> <slot_dir> [args]
-```
-
-| diagnostic         | backends     | what it produces                                     |
-|--------------------|--------------|------------------------------------------------------|
-| `ir_opt`           | pycr, numba  | optimized LLVM IR for the inner kernel               |
-| `ir_unopt`         | pycr         | pre-optimization IR (from pycr's debug dump)         |
-| `asm`              | pycr, numba  | native asm via `llc -O3` (auto-runs `ir_opt`)        |
-| `mca`              | pycr, numba  | llvm-mca pipeline analysis per loop (auto-runs `asm`)|
-| `cr_tree`          | pycr         | pycr's lowered chain-of-recurrences tree             |
-| `arith_throughput` | pycr         | strip stores, re-JIT, time pure-arith throughput     |
-
-Note: `arith_throughput` is *not* auto-run (it's a specialized measurement
-diagnostic, not a static artifact). Invoke explicitly when wanted.
-
-## Dashboard
-
-After a run finishes, launch Jupyter Lab against the results:
-
-```sh
-docker compose up notebook              # http://localhost:8888  (no token)
-# open notebooks/dashboard.ipynb in the browser, Run All
-```
-
-The notebook auto-loads the most recent run dir under `results/`. Override
-`RUN_DIR` in the first code cell to inspect a specific run. Four views:
-
-1. Throughput vs N per expression (one subplot per expr, lines per backend)
-2. Speedup ratios pycr vs others
-3. Bar chart at the largest N
-4. Inline diagnostic inspector (CR tree, IR snippet, mca header) for a chosen slot
-
-The loader is a real module (`benchmarks/dashboard/loader.py`) so you can
-reuse it from other notebooks or scripts:
-
-```python
-from benchmarks.dashboard import loader
-df = loader.load_run('results/polynomials.deg6/<ts>')
-```
-
-## Experiments
-
-One-offs that don't fit the expr×N shape live under `benchmarks/experiments/`:
-
-```sh
-python -m benchmarks.experiments.cache_residency
-# -> results/experiments/cache_residency/<ts>/cache_residency.json
-```
-
-## Reproducibility
-
-The Docker image pins each backend to single-threaded execution
-(`OMP_NUM_THREADS=1`, `NUMBA_NUM_THREADS=1`, …) and the entrypoint uses
-`taskset -c $CPU_PIN` to bind the process to one core. `docker-compose.yml`
-restricts the container to one core via `cpuset`. For tightest numbers on
-the host:
-
-```sh
-echo 0 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo
-# and consider isolcpus=<n> on the kernel cmdline
-```
-
-## Project layout
-
-```
-benchmarks/
-  ast_compile.py       # expression parser, AST, int-power expansion, [groups]
-  timing.py            # one timer used everywhere
-  artifacts.py         # stdio capture, section extraction
-  layout.py            # path conventions for results/
-  runner.py            # the run() entry point (importable; no CLI)
-  runners/
-    numpy.py  numba.py  pycr.py   # backend prepare() functions
-  diag/
-    __init__.py        # dispatcher
-    ir_unopt.py  ir_opt.py
-    asm.py  mca.py
-    cr_tree.py
-    arith_throughput.py
-  experiments/
-    cache_residency.py
-docker/
-  Dockerfile
-  entrypoint.sh
-docker-compose.yml
-expressions.txt
-```
+See `../results/harness/CONTRACT.md` (copied here as `harness/CONTRACT.md`)
+for the full adapter contract, and `../results/README.md` for background on
+the metrics collected and known engine quirks (space-sensitive MCR parsers,
+mcrcompiler's `exp_q1` divergence, etc.) — those notes still apply verbatim
+since the adapters themselves are unchanged, just re-hosted in containers.

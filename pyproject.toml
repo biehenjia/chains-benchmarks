@@ -1,25 +1,18 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "chains-benchmarks"
 version = "0.1.0"
-description = "Reproducible benchmarks comparing numpy, numba, and pycr (chains-of-recurrences)."
+description = "Multi-engine chains-of-recurrences benchmark harness (pycr, MCR_1999, mcrcompiler; chains++ deferred)."
 requires-python = ">=3.10"
-# pycr is intentionally not listed here: the Docker build (docker/Dockerfile)
-# is the canonical install path and pins it from git. Add `pycr @ git+...` to
-# this list if you want `pip install -e .` to work outside Docker.
+# Host-side coordinator deps only (bench.py + harness/run.py dispatch is
+# stdlib-only). numpy/sympy/mpmath are needed if you run harness/{compare,
+# reference}.py directly on the host instead of via `docker compose run
+# coordinator ...`. Nothing engine-specific here — each engine's toolchain
+# (LLVM, gcc, JDK) lives entirely inside its own container image.
 dependencies = [
     "numpy",
-    "numba",
-    "matplotlib",
     "sympy",
     "mpmath",
-    "llvmlite",
-    "pandas",
-    "jupyterlab",
 ]
 
-[tool.setuptools.packages.find]
-include = ["benchmarks*"]
+[tool.uv]
+package = false

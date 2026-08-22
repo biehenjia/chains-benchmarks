@@ -1,4 +1,4 @@
-# One expression per line. Free variables: x, y, z.
+# One expression per line. Free variables: x, y, z, t.
 # '#' comments and blank lines ignored.
 # Sections: `[group]` or `[group.subgroup]`. An expression under
 # `[polynomials.deg6]` belongs to both `polynomials` and `polynomials.deg6`.
@@ -32,3 +32,9 @@ single: x
 [mixed]
 trigexp: exp(0.25*x**2-0.3*y**2)*cos(0.3*x**3+0.5*x**2+2*x*y-0.5*y**2)
 cosexp: cos(20*x)*exp(x**2)
+
+# The "big MCR expr" — 3D (t, x, y) reference workload from chains++/.docs/shift-fastpath-handoff.md.
+# 20M points at the reference domain t:(0,0.05,20) x:(0,0.001,1000) y:(0,0.001,1000).
+# Reference (from chains++ .docs): first=-1, last=0.321947, sum=-1.11368e+07.
+[mcr_hard]
+mcr_txy_hard: (1/3*t**2 + 1/5*t - 1) * exp(1/4*x**2 - 1/3*y**2) * cos(1/3*x**3 + 1/2*x**2 + 2*x*y - 1/2*y**2)

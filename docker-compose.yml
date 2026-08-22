@@ -1,61 +1,67 @@
 # Usage:
-#   docker compose build
-#   docker compose up notebook                           # Jupyter on :8888 (primary)
-#   docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
-#   docker compose run --rm diag list
-#   docker compose run --rm diag ir_opt results/.../slot/
-#   docker compose run --rm shell                        # interactive shell
+#   docker compose build                      # build all engine + coordinator images
+#   ./bench.py --exprs poly5t1,exp2 --engines pycr_engine,mcr_1999   # host-side driver
+#   docker compose run --rm coordinator harness/compare.py results/runs/<ts>_<label>
+#   docker compose run --rm shell             # interactive shell in the coordinator image
+#
+# bench.py / harness/run.py run on the HOST (not in a container) and dispatch
+# each engine via `docker compose run --rm -T <service> <job.json> <outdir>`.
+# ./results is mounted at /work in every engine service so job.json/result.json/
+# values.f64 are visible on both sides of that boundary.
 
-x-bench-base: &bench-base
-  build:
-    context: .
-    dockerfile: docker/Dockerfile
-  image: chains_benchmarks:latest
-  platform: "${BENCH_PLATFORM:-linux/arm64}"
-  cpuset: "0"
-  environment:
-    CPU_PIN: "${CPU_PIN:-0}"
-    OMP_NUM_THREADS: "1"
-    MKL_NUM_THREADS: "1"
-    OPENBLAS_NUM_THREADS: "1"
-    NUMBA_NUM_THREADS: "1"
+x-engine-base: &engine-base
   volumes:
-    - ./results:/app/results
-    - ./expressions.txt:/app/expressions.txt:ro
+    - ./results:/work
 
 services:
-  # Diagnostic dispatcher. Pass diag args directly.
-  diag:
-    <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh", "python", "-m", "benchmarks.diag"]
-    command: ["list"]
+  pycr_engine:
+    <<: *engine-base
+    build:
+      context: .
+      dockerfile: engines/pycr_engine/Dockerfile
+    image: chains_bench/pycr_engine:latest
 
-  # Generic Python entrypoint. Use to run the benchmark API directly, e.g.
-  #   docker compose run --rm py -c "from benchmarks import run; run('polynomials.deg6')"
-  py:
-    <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh", "python"]
-    command: []
+  mcr_1999:
+    <<: *engine-base
+    build:
+      context: .
+      dockerfile: engines/mcr_1999/Dockerfile
+    image: chains_bench/mcr_1999:latest
 
-  # Jupyter Lab on http://localhost:8888 (no token by default — local use).
-  # notebooks/ is bind-mounted so saves persist.
-  notebook:
-    <<: *bench-base
-    entrypoint: ["/usr/local/bin/entrypoint.sh", "jupyter", "lab",
-                 "--ip=0.0.0.0", "--no-browser", "--allow-root",
-                 "--NotebookApp.token=", "--NotebookApp.password=",
-                 "--ServerApp.token=", "--ServerApp.password="]
-    command: []
-    ports:
-      - "8888:8888"
+  mcrcompiler:
+    <<: *engine-base
+    build:
+      context: .
+      dockerfile: engines/mcrcompiler/Dockerfile
+    image: chains_bench/mcrcompiler:latest
+
+  # chains++ is deferred (being fixed upstream) — deliberately no service/
+  # Dockerfile here yet. See engines/chains++/STATUS.md.
+
+  # Coordinator: pure-Python analysis steps (compare/reference/combined/timings)
+  # plus an interactive shell. Does NOT run bench.py/harness/run.py itself —
+  # those need the Docker CLI/socket and run on the host. See
+  # docker/coordinator.Dockerfile for details.
+  coordinator:
+    build:
+      context: .
+      dockerfile: docker/coordinator.Dockerfile
+    image: chains_bench/coordinator:latest
     volumes:
       - ./results:/app/results
-      - ./expressions.txt:/app/expressions.txt:ro
-      - ./benchmarks:/app/benchmarks
-      - ./notebooks:/app/notebooks
-    working_dir: /app/notebooks
+      - ./harness:/app/harness
+      - ./expressions:/app/expressions
+    entrypoint: ["python3"]
+    command: []
 
   shell:
-    <<: *bench-base
+    build:
+      context: .
+      dockerfile: docker/coordinator.Dockerfile
+    image: chains_bench/coordinator:latest
+    volumes:
+      - ./results:/app/results
+      - ./harness:/app/harness
+      - ./expressions:/app/expressions
     entrypoint: ["bash"]
     command: []
